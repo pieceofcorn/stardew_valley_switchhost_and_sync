@@ -1,0 +1,110 @@
+name: Publish Windows v0.1.0
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/release-v0.1.0.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14.4'
+      - name: Test and build
+        shell: pwsh
+        run: |
+          python -m unittest -v test_sync
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build.ps1 -DistPath 'dist\release-build'
+      - name: Package Windows x64 ZIP
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = (Resolve-Path -LiteralPath '.build-deps').Path
+          @'
+          from importlib.metadata import distribution
+          from pathlib import Path
+          import ssl
+          import sys
+          from urllib.request import urlopen
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          app = Path('dist/release-build/StardewSaveSync')
+          assert {file.name for file in app.iterdir()} == {
+              'StardewSaveSync.exe', '_internal', 'README.md', 'THIRD_PARTY_NOTICES.md'
+          }
+          licenses = app / 'Licenses'
+          licenses.mkdir()
+          components = ('httpx', 'httpcore', 'anyio', 'h11', 'idna', 'socksio',
+                        'typing-extensions', 'certifi', 'pyinstaller')
+          for component in components:
+              package = distribution(component)
+              texts = [
+                  item for item in package.files or ()
+                  if item.parts[0].endswith('.dist-info')
+                  and item.name.lower().startswith(('license', 'copying', 'notice'))
+              ]
+              assert texts, component
+              destination = licenses / f'{component}-{package.version}'
+              destination.mkdir()
+              for item in texts:
+                  (destination / item.name).write_bytes(Path(package.locate_file(item)).read_bytes())
+          (licenses / 'CPython-3.14.4-LICENSE.txt').write_bytes(
+              (Path(sys.base_prefix) / 'LICENSE.txt').read_bytes()
+          )
+          openssl_version = ssl.OPENSSL_VERSION.split()[1]
+          assert openssl_version == '3.0.19', ssl.OPENSSL_VERSION
+          sources = {
+              'GNU-LGPL-3.0.txt': ('https://www.gnu.org/licenses/lgpl-3.0.txt', b'GNU LESSER GENERAL PUBLIC LICENSE'),
+              'GNU-GPL-3.0.txt': ('https://www.gnu.org/licenses/gpl-3.0.txt', b'GNU GENERAL PUBLIC LICENSE'),
+              'OpenSSL-3.0.19-LICENSE.txt': (
+                  'https://raw.githubusercontent.com/openssl/openssl/openssl-3.0.19/LICENSE.txt', b'Apache License'
+              ),
+          }
+          for name, (url, marker) in sources.items():
+              with urlopen(url, timeout=30) as response:
+                  body = response.read(100_000)
+              assert marker in body, name
+              (licenses / name).write_bytes(body)
+          asset = Path('StardewSaveSync-v0.1.0-windows-x64.zip')
+          with ZipFile(asset, 'w', ZIP_DEFLATED, compresslevel=6) as archive:
+              for path in sorted(app.rglob('*')):
+                  if path.is_file():
+                      archive.write(path, path.relative_to(app.parent).as_posix())
+          with ZipFile(asset) as archive:
+              assert archive.testzip() is None
+              assert 'StardewSaveSync/StardewSaveSync.exe' in archive.namelist()
+              excluded = {'settings.json', 'instance.lock', 'localbackups', 'stardew-saves-repo',
+                          'mingit', '.git', 'saves', 'hostswitcher.dll', 'stardewmoddingapi.dll'}
+              assert all(not excluded.intersection(name.lower().split('/')) for name in archive.namelist())
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          @'
+          ## Windows 便携版
+
+          下载 **StardewSaveSync-v0.1.0-windows-x64.zip**，完整解压后打开 StardewSaveSync.exe。首次运行会检测 Git，缺少 Git 时可选择下载 MinGit。
+
+          - 支持按农场进行 GitHub 上传、下载和智能比较。
+          - 覆盖前会保留本地快照，可恢复快照或 GitHub 历史版本。
+          - 下载时可选切换本机房主，默认关闭。工具生成的换主副本仅在本机使用。
+
+          离线换主实现参考了 **lyneyj 的 HostSwitcher 2.0.0**。打开换主后的存档仍需通过 SMAPI 加载原模组。 [HostSwitcher 原发布页](https://www.nexusmods.com/stardewvalley/mods/48601)
+
+          [配置和使用说明](https://github.com/pieceofcorn/stardew_valley_switchhost_and_sync/blob/v0.1.0/README.md)
+          '@ | Set-Content -LiteralPath 'release-notes.md' -Encoding utf8
+          gh release create v0.1.0 'StardewSaveSync-v0.1.0-windows-x64.zip' --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title 'Stardew Save Sync v0.1.0' --notes-file 'release-notes.md'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
